@@ -107,6 +107,7 @@ Control which models power your agents:
 | `/audit` | Pre-commit security and quality review |
 | `/preflight` | Workflow: parallel audit, security, accessibility and test review of a branch — every finding verified, then one fix pass |
 | `/sweep` | Workflow: scan the whole codebase for security, cleanup, accessibility or duplication issues, one scanner per area — a separate agent checks each finding, and nothing is changed |
+| `/qa` | Test the running app like a user: one tester per area in its own browser session or simulator, every finding reproduced in a fresh session, then fixed and rechecked (see [QA](#qa)) |
 | `/test` | Run tests, analyze failures, generate test coverage |
 | `/cleanup` | Find and remove dead code, unused imports, technical debt (whole-codebase scans run as `/sweep`) |
 | `/refactor` | Safe refactoring — rename, extract, inline, or move code with validation |
@@ -458,11 +459,31 @@ claude agents                 # watch the runs; attach to any marked "Needs inpu
 
 ### Keeping token use down
 
-- Long-running agents (`implement`, `parallelize`, `audit`, `secure`, `a11y`) compact their context at 250k tokens instead of near the 1M limit, which roughly halves what they re-read on every turn.
+- Long-running agents (`implement`, `parallelize`, `audit`, `secure`, `a11y`, `qa`) compact their context at 250k tokens instead of near the 1M limit, which roughly halves what they re-read on every turn.
 - Agents read only the plan sections they need and keep shared codebase conventions in `tasks/CONVENTIONS.md`, so each phase doesn't rediscover them.
 - `tasks/STATE.md` is a short index (a header plus one row per plan). Longer notes belong in the plan file. Run `/update` once to migrate an older, longer STATE.md; notes from it are moved into the plan files, not deleted.
 - `CLAUDE.md` loads into every session and subagent, so `/update` keeps it under about 200 lines and 20KB. Detail goes into `docs/architecture/`, one file per topic, which agents read when they work on that topic.
 - Optional, for your own sessions: autopilot's orchestrator runs in your main session, so a lower main-session compaction window helps too, e.g. `/autocompact 400k`.
+
+---
+
+## QA
+
+`/qa` tests the running app the way its users would, then fixes what it finds:
+
+```
+map the app → you sign in once → testers per area, in parallel → each finding replayed → report → fixes → recheck
+```
+
+- **Separate browsers**: testers drive [Playwright CLI](https://github.com/microsoft/playwright-cli) (`npm install -g @playwright/cli@latest`; `/qa` offers to install it). Each tester gets its own headless session, so your own Chrome profile is never touched. With `--chrome`, it drives a separate Chrome profile through Claude in Chrome instead (make a Chrome profile named QA and install the Claude extension in it). That one browser means testers take turns.
+- **Mobile apps**: iOS simulators (`xcrun simctl`) and Android emulators (`adb`), driven with [Maestro](https://maestro.dev). `/qa` builds and installs the app with the project's own run command. Each device tests its areas one after another.
+- **Signing in is the one stop**: it reads the code to find the roles (admin, member, guest) and how each signs in. If the project's seed or fixture files have test accounts and the app is local or a test environment, it signs in itself. Otherwise it opens a visible window per role and asks you once. Logins are saved in `tasks/qa/.auth/` (never committed) and reused on later runs while they hold.
+- **Sign-in walls mid-run** don't stop anything: a tester notes the wall and carries on. At the end, `/qa` asks you once about all of them and retests only those areas.
+- **What testers check**: each area's flows end to end, unusual inputs, back/reload/double-submit, empty, loading and error states (with mocked API failures and offline mode), whether other roles and signed-out users are kept out, console errors and failed requests, and layout at desktop and phone width. Testers never edit code. They don't sign out of the shared session, make real payments, or message real people, and production is read-only (`--prod`).
+- **Only what reproduces is reported**: a fresh session replays every finding's steps. The report (`tasks/qa/{date}/REPORT.md`) lists the confirmed findings with steps, screenshots and likely files, and keeps unverified and untested items apart.
+- **Fixes**: once you choose (or with `--fix`), fewer than 6 findings go to one `implement` agent. More go to the `streams` workflow, split by file. Fixers add a regression test where the project already tests that layer. Each fixed finding is then replayed (at most two rounds), and nothing is committed. `/qa --recheck` replays the open findings later.
+- **Scope and cost**: browser testing is the most token-hungry thing blueprints does. Use `/qa checkout` or `/qa --changed` to test less, and `--max N` for fewer testers at once (default 4). Testers run on Sonnet at the default power level, reading page snapshots rather than screenshots wherever they can.
+- **As a workflow**: testing and replaying run as the `probe` workflow when [dynamic workflows](https://code.claude.com/docs/en/workflows) are available, and as parallel subagents otherwise.
 
 ---
 
@@ -514,7 +535,7 @@ Things that work differently in Codex:
 - **Invoke skills with `$`**: `$autopilot`, `$blueprint`, `$kickoff`. `$autopilot`, `$dispatch`, `$integrate`, `$release`, `$merge` and `$flush` only run when you invoke them; the rest Codex can also pick up from your request.
 - **Context commands**: Claude Code runs a command's `!` lines before the prompt; in Codex they become the first steps the skill runs.
 - **Power level** sets each agent's reasoning effort (low / medium / high) instead of a model, since available models depend on your plan. Agents use your session's model.
-- **No workflows**: Codex has no workflows, so `$autopilot` runs its review with parallel agents, `$parallelize` uses its orchestrator agent, and `$secure`, `$cleanup`, `$a11y` and `$dry` scan with a single agent (the same fallbacks Claude Code uses without workflows). There is no `$sweep`.
+- **No workflows**: Codex has no workflows, so `$autopilot` runs its review with parallel agents, `$parallelize` uses its orchestrator agent, `$secure`, `$cleanup`, `$a11y` and `$dry` scan with a single agent, and `$qa` launches its testers as agents (the same fallbacks Claude Code uses without workflows). There is no `$sweep`. `$qa` drives Playwright CLI and simulators; Claude in Chrome (`--chrome`) is Claude Code only.
 - **Parallel streams**: Codex agents can't start agents of their own by default, so `$parallelize` runs its streams one after another. To run them in parallel, add this to `~/.codex/config.toml`:
   ```toml
   [agents]
@@ -553,7 +574,7 @@ Agents are specialized workers launched by commands. Each agent is assigned a mo
 | Tier | Agents | Description |
 |------|--------|-------------|
 | **Lightweight** | commit, changelog, handoff, cleanup, imagine, og | Rote tasks — fast models suffice |
-| **Research** | research-codebase, research-docs, research-web | Search and synthesize |
+| **Research** | research-codebase, research-docs, research-web, qa | Search, explore and report |
 | **Standard** | blueprint, implement, parallelize, bootstrap, refactor, test, explain, docs, dry, storyboard, finalize, migrate, a11y, diagram, i18n, onboard, release, showcase, visuals, update, brand, copywrite, email, pitch | Balanced reasoning |
 | **Heavyweight** | audit, diagnose, secure | Deep reasoning, high-stakes analysis |
 
@@ -587,6 +608,7 @@ Agents are specialized workers launched by commands. Each agent is assigned a mo
 | `parallelize` | `/parallelize` | Multi-agent orchestration |
 | `pitch` | `/pitch` | On-brand HTML presentation deck creation |
 | `blueprint` | `/blueprint` | Structured plan creation |
+| `qa` | `/qa` | Map the app, test one area in a browser or simulator, and replay findings |
 | `refactor` | `/refactor` | Safe code refactoring with validation |
 | `release` | `/release` | Version bumps, changelogs, tags, and publishing |
 | `research-codebase` | `/research` | Code exploration |
@@ -606,19 +628,20 @@ After installation, your `.claude` directory will contain:
 
 ```
 .claude/
-├── commands/          # 49 command files
+├── commands/          # 50 command files
 │   ├── audit.md
 │   ├── autopilot.md
 │   ├── bootstrap.md
 │   ├── brainstorm.md
 │   └── ...
-├── agents/            # 36 agent files
+├── agents/            # 37 agent files
 │   ├── audit.md
 │   ├── bootstrap.md
 │   ├── changelog.md
 │   └── ...
 ├── workflows/
 │   ├── preflight.js       # Branch review workflow (runs as /preflight)
+│   ├── probe.js           # QA testers per area, then a replay of every finding (used by /qa)
 │   ├── sweep.js           # Whole-codebase scan workflow (runs as /sweep; used by /secure, /cleanup, /a11y, /dry)
 │   └── streams.js         # Parallel streams for plan tasks (used by /parallelize and /autopilot)
 ├── blueprints/
@@ -638,6 +661,7 @@ tasks/                         # Runtime artifacts (created during use)
 │   ├── HANDOFF.md             # Session handoff document
 │   └── PHASE_SUMMARY_*.md    # Phase summaries
 ├── pages/                     # Glance pages (never committed)
+├── qa/                        # QA reports, screenshots and saved sign-ins (never committed)
 ├── CONVENTIONS.md             # Codebase conventions shared by implementation agents
 └── STATE.md                   # Active plan tracker (short index)
 ```
@@ -657,7 +681,8 @@ tasks/                         # Runtime artifacts (created during use)
 - Node.js 20.0.0 or higher
 - Claude Code CLI — v2.1.296 or later for the per-agent compaction settings (older versions ignore them). Parallel runs (`/autopilot`'s offer or `/dispatch`) launch with `claude --bg`, which needs background agents (`claude agents`); without it, it prints the commands for you to run.
 - Or Codex — tested with Codex CLI 0.163 (skills in `.agents/skills`, TOML custom agents, hooks)
-- Optional: [dynamic workflows](https://code.claude.com/docs/en/workflows) for `/preflight`, `/sweep` and `streams` (on paid plans; Pro users enable them in `/config`). Without them, autopilot runs the same review with parallel subagents, `/parallelize` uses its orchestrator agent, and the scan commands use a single agent.
+- Optional: [dynamic workflows](https://code.claude.com/docs/en/workflows) for `/preflight`, `/sweep`, `streams` and `probe` (on paid plans; Pro users enable them in `/config`). Without them, autopilot runs the same review with parallel subagents, `/parallelize` uses its orchestrator agent, the scan commands use a single agent, and `/qa` launches its testers as subagents.
+- For `/qa`: [Playwright CLI](https://github.com/microsoft/playwright-cli) for web apps (or Claude in Chrome with `--chrome`); Xcode or the Android SDK, plus [Maestro](https://maestro.dev), for mobile apps.
 - The typecheck gate needs `sh` (macOS, Linux, or Git Bash on Windows); without it the gate is skipped.
 - The glance hook needs Node and the `claude` (or `codex`) CLI; the installer records where they are.
 

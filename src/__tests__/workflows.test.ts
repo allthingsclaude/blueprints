@@ -104,8 +104,8 @@ const section = (agent: string, heading: string) => {
 describe('workflow scripts', () => {
   const names = fs.readdirSync(workflowsDir).filter(f => f.endsWith('.js')).map(f => f.replace(/\.js$/, ''));
 
-  it('ships preflight, sweep and streams', () => {
-    expect(names.sort()).toEqual(['preflight', 'streams', 'sweep']);
+  it('ships preflight, probe, sweep and streams', () => {
+    expect(names.sort()).toEqual(['preflight', 'probe', 'streams', 'sweep']);
   });
 
   for (const name of names) {
@@ -128,6 +128,18 @@ describe('workflow scripts', () => {
     }
     for (const agent of ['a11y', 'cleanup', 'dry']) expect(section(agent, '## Scan-Only Mode (sweep)')).toContain('`autoFixable');
     expect(section('dry', '## Scan-Only Mode (sweep)')).toContain('`also`');
+    const explore = section('qa', '## Explore Mode');
+    for (const field of ['findings', 'more', 'blocked', 'covered', 'summary', 'severity', 'title', 'category', 'where', 'role', 'viewport', 'steps', 'expected', 'actual', 'evidence', 'files', 'needs']) {
+      expect(explore, `qa explore: ${field}`).toContain(`\`${field}\``);
+    }
+    const reproduce = section('qa', '## Reproduce Mode');
+    for (const field of ['id', 'result', 'reason', 'evidence', 'reproduced', 'not-reproduced', 'not-a-bug', 'blocked']) {
+      expect(reproduce, `qa reproduce: ${field}`).toContain(`\`${field}\``);
+    }
+    const map = section('qa', '## Map-Only Mode');
+    for (const field of ['web', 'mobile', 'areas', 'roles', 'risky', 'notes', 'entry', 'pages', 'flows', 'shell', 'signIn', 'testAccounts', 'appId']) {
+      expect(map, `qa map: ${field}`).toContain(`\`${field}`);
+    }
     const modes = section('parallelize', '## Workflow Modes (streams)');
     for (const field of ['planFile', 'checks', 'test', 'baseline', 'installed', 'streams', 'agentType', 'readFirst', 'notes', 'passing', 'failing', 'fixes', 'finished']) {
       expect(modes, field).toContain(`\`${field}\``);
@@ -623,5 +635,227 @@ describe('sweep', () => {
 
   it('refuses kinds it does not know', async () => {
     await expect(runWorkflow('sweep', { kinds: ['perf'] }, () => null)).rejects.toThrow(/no known kinds/);
+  });
+});
+
+describe('probe', () => {
+  const roles = [
+    { name: 'member', auth: '<TASKS_DIR>/qa/.auth/member.json', canAccess: ['Dashboard', 'App home'] },
+    { name: 'admin', profile: '<TASKS_DIR>/qa/.profile/admin', canAccess: ['Settings'] },
+  ];
+  const areas = [
+    { name: 'Dashboard', platform: 'web', role: 'member', entry: '/dashboard', pages: ['/dashboard'], flows: ['see stats'], files: ['src/app/dashboard'], shell: true },
+    { name: 'Settings', platform: 'web', role: 'admin', entry: '/settings', pages: ['/settings', '/settings/billing'], flows: ['change name'], files: ['src/app/settings'], shell: false },
+    { name: 'App home', platform: 'ios', role: 'member', entry: 'Home', pages: ['Home'], flows: ['pull to refresh'], files: ['mobile/app'], shell: false },
+    { name: 'Android home', platform: 'android', role: 'member', entry: 'Home', pages: [], flows: [], files: [], shell: false },
+  ];
+  const devices = [{ platform: 'ios', id: 'UDID-1', name: 'iPhone 16', appId: 'com.example.app', role: 'member' }];
+  const base = { baseUrl: 'http://localhost:3000', runDir: '<TASKS_DIR>/qa/2026-11-26' };
+  const finding = (severity: string, title: string, extra = {}) => ({
+    severity, title, where: 'http://localhost:3000/dashboard', role: 'member', steps: ['open the page'], expected: 'it works', actual: 'it breaks', ...extra,
+  });
+  const report = (findings: unknown[], extra = {}) => ({ findings, blocked: [], covered: 'the main flows', summary: `${findings.length} found`, ...extra });
+  const quiet = () => report([]);
+  const prompts = (calls: { prompt: string; opts: Opts }[]) => (label: string) => calls.find(c => c.opts.label === label)!.prompt;
+
+  it('tests each area once, replays its findings in a fresh session, and keeps only what reproduces', async () => {
+    const { result, calls, labels } = await runWorkflow('probe', { ...base, areas, roles, devices, maxTesters: 1, context: 'Stripe is in test mode' }, (_p, o) => {
+      switch (o.label) {
+        case 'explore: Dashboard': return report([
+          finding('important', 'chart overlaps the sidebar at phone width', { viewport: 'phone', evidence: ['dash.jpeg'], files: ['src/app/dashboard/Chart.tsx'] }),
+          finding('critical', 'saving a widget blanks the page'),
+        ]);
+        case 'explore: Settings': return report([finding('minor', 'typo in the heading', { role: 'admin' })], {
+          more: 2,
+          blocked: [{ what: 'billing tab', reason: 'needs an owner sign-in', needs: 'sign-in', role: 'owner', url: '/settings/billing' }],
+        });
+        case 'explore: App home': return report([finding('important', 'refresh spinner never stops', { where: 'Home' })]);
+        case 'reproduce: Dashboard': return { verdicts: [
+          { id: 'A1-1', result: 'reproduced', reason: 'overlaps at 390px', evidence: ['repro.jpeg'] },
+          { id: 'A1-2', result: 'not-reproduced', reason: 'saved fine' },
+        ] };
+        case 'reproduce: Dashboard: A1-2 (2nd try)': return { verdicts: [{ id: 'A1-2', result: 'reproduced', reason: 'blank on the second save' }] };
+        case 'reproduce: Settings': return { verdicts: [{ id: 'A2-1', result: 'not-a-bug', reason: 'the product name is spelled that way' }] };
+        case 'reproduce: iPhone 16': return { verdicts: [] };
+        case 'reproduce: iPhone 16 (retry)': return { verdicts: [{ id: 'A3-1', result: 'blocked', reason: 'the app asked to sign in again' }] };
+        default: return null;
+      }
+    });
+
+    expect(new Set(labels)).toEqual(new Set([
+      'explore: Dashboard', 'reproduce: Dashboard', 'reproduce: Dashboard: A1-2 (2nd try)', 'explore: Settings', 'reproduce: Settings',
+      'explore: App home', 'reproduce: iPhone 16', 'reproduce: iPhone 16 (retry)',
+    ]));
+    // One lane: the second web area waits for the first area's replay
+    expect(labels.indexOf('explore: Settings')).toBeGreaterThan(labels.indexOf('reproduce: Dashboard: A1-2 (2nd try)'));
+    for (const c of calls) expect(c.opts.agentType, c.opts.label).toBe('qa');
+    for (const c of calls.filter(c => c.opts.label?.startsWith('reproduce'))) expect(c.opts.model, c.opts.label).toBe('sonnet');
+
+    const prompt = prompts(calls);
+    expect(prompt('explore: Dashboard')).toContain('state-load <TASKS_DIR>/qa/.auth/member.json');
+    expect(prompt('explore: Dashboard')).toContain("These shouldn't reach this area, so check each is refused: a guest session (no sign-in), admin (a copy of the profile `<TASKS_DIR>/qa/.profile/admin`).");
+    expect(prompt('explore: Dashboard')).toContain('session `qa-1-dashboard`');
+    expect(prompt('explore: Dashboard')).toContain('Start at /dashboard on http://localhost:3000');
+    expect(prompt('explore: Dashboard')).toContain('You own the app shell');
+    expect(prompt('explore: Dashboard')).toContain('Notes from /qa: Stripe is in test mode');
+    expect(prompt('explore: Settings')).toContain('Another tester owns the app shell');
+    expect(prompt('explore: Settings')).toContain('copy of the signed-in profile `<TASKS_DIR>/qa/.profile/admin`');
+    expect(prompt('explore: Settings')).toContain('member (`state-load <TASKS_DIR>/qa/.auth/member.json`)');
+    expect(prompt('explore: App home')).toContain('Device: iPhone 16 (ios, id `UDID-1`), app `com.example.app`');
+    expect(prompt('explore: App home')).toContain('Test as the device is signed in (member).');
+    expect(prompt('explore: App home')).not.toContain('app shell');
+    expect(prompt('reproduce: Dashboard')).toContain('App: http://localhost:3000');
+    expect(prompt('reproduce: Dashboard')).toContain('session `qa-1-check-dashboard`');
+    expect(prompt('reproduce: Dashboard')).toContain('"id": "A1-2"');
+    expect(prompt('reproduce: Dashboard: A1-2 (2nd try)')).toContain('session `qa-1-check-dashboard-2nd`');
+    expect(prompt('reproduce: iPhone 16')).toContain('The device is signed in already');
+    expect(prompt('reproduce: iPhone 16 (retry)')).not.toContain('App: ');
+    for (const c of calls) expect(c.prompt).not.toContain('Read-only');
+
+    expect(result.confirmed.map((f: { id: string; ref: string }) => [f.id, f.ref])).toEqual([['QA-1', 'A1-2'], ['QA-2', 'A1-1']]);
+    expect(result.confirmed[1]).toMatchObject({ area: 'Dashboard', role: 'member', viewport: 'phone', files: ['src/app/dashboard/Chart.tsx'], evidence: ['dash.jpeg', 'repro.jpeg'] });
+    expect(result.nextId).toBe(3);
+    expect(result.dropped).toEqual([expect.objectContaining({ id: 'A2-1', result: 'not-a-bug', reason: 'the product name is spelled that way' })]);
+    expect(result.unverified).toEqual([expect.objectContaining({ id: 'A3-1', platform: 'ios', reason: 'the app asked to sign in again' })]);
+    expect(result.blocked).toEqual([expect.objectContaining({ area: 'Settings', needs: 'sign-in', role: 'owner' })]);
+    expect(result.skipped).toEqual([{ area: 'Android home', reason: 'no android device is ready' }]);
+    expect(result.leftOut).toBe(2);
+    expect(result.coverage).toEqual(['Dashboard: the main flows', 'Settings: the main flows', 'App home: the main flows']);
+  });
+
+  it('keeps areas with the same name apart, and continues the numbering for a rerun', async () => {
+    const twins = [
+      { name: 'Settings', platform: 'web', role: 'member', entry: '/settings' },
+      { name: 'Settings', platform: 'iOS', role: 'member', entry: 'Settings' },
+    ];
+    const { result, calls } = await runWorkflow('probe', { ...base, areas: twins, roles, devices, keyPrefix: 'B', firstId: 7 }, (_p, o) => {
+      if (o.label === 'explore: Settings (web)') return report([finding('important', 'web bug')], { more: 1, covered: 'web settings' });
+      if (o.label === 'explore: Settings (ios)') return report([finding('minor', 'ios bug', { where: 'Settings' })], { more: 3, covered: 'ios settings' });
+      if (o.label === 'reproduce: Settings (web)') return { verdicts: [{ id: 'B1-1', result: 'reproduced', reason: 'yes' }] };
+      if (o.label === 'reproduce: iPhone 16') return { verdicts: [{ id: 'B2-1', result: 'reproduced', reason: 'yes' }] };
+      return null;
+    });
+    const prompt = prompts(calls);
+    expect(prompt('explore: Settings (web)')).toContain('under `<TASKS_DIR>/qa/2026-11-26/settings/`');
+    expect(prompt('explore: Settings (ios)')).toContain('under `<TASKS_DIR>/qa/2026-11-26/settings-ios/`');
+    expect(prompt('explore: Settings (web)')).toContain('You own the app shell');
+    expect(result.coverage).toEqual(['Settings (web): web settings', 'Settings (ios): ios settings']);
+    expect(result.leftOut).toBe(4);
+    expect(result.confirmed.map((f: { id: string; ref: string }) => [f.id, f.ref])).toEqual([['QA-7', 'B1-1'], ['QA-8', 'B2-1']]);
+    expect(result.nextId).toBe(9);
+  });
+
+  it('skips what it can\'t test safely: unknown platforms, other hosts, missing URLs', async () => {
+    const odd = [
+      { name: 'Home', platform: 'web', role: 'member', entry: '/' },
+      { name: 'Phone', platform: 'mobile', role: 'member', entry: 'Home' },
+      { name: 'Admin', platform: 'web', role: 'admin', entry: 'https://admin.acme.com/' },
+    ];
+    const { result, labels } = await runWorkflow('probe', { ...base, areas: odd, roles }, quiet);
+    expect(labels).toEqual(['explore: Home']);
+    expect(result.skipped).toEqual([
+      { area: 'Phone', reason: 'unknown platform "mobile" (use web, ios or android)' },
+      { area: 'Admin', reason: 'its entry https://admin.acme.com/ is on another host than http://localhost:3000' },
+    ]);
+    await expect(runWorkflow('probe', { areas: [odd[2]], runDir: 'r' }, quiet)).rejects.toThrow(/wasn't checked as a safe host/);
+  });
+
+  it('lets roles with a test account sign in themselves, and tells a device tester when its role differs', async () => {
+    const seeded = [{ name: 'member', seed: 'prisma/seed.ts', auth: 'x.json' }];
+    const mixed = [
+      { name: 'Web home', platform: 'web', role: 'member', entry: '/' },
+      { name: 'Onboarding', platform: 'ios', role: 'guest', entry: 'Welcome' },
+      { name: 'Admin app', platform: 'ios', role: 'admin', entry: 'Admin' },
+    ];
+    const { calls } = await runWorkflow('probe', { ...base, areas: mixed, roles: seeded, devices }, quiet);
+    const prompt = prompts(calls);
+    expect(prompt('explore: Web home')).toContain("sign in yourself, in your own session, with member's test account in `prisma/seed.ts`");
+    expect(prompt('explore: Web home')).not.toContain('state-load');
+    expect(prompt('explore: Onboarding')).toContain('This area is for signed-out users, but the device is signed in as member and must stay that way');
+    expect(prompt('explore: Admin app')).toContain('This area is meant for admin, but the device is signed in as member. Test as member');
+    for (const c of calls.filter(c => c.opts.label !== 'explore: Web home')) expect(c.prompt).toContain('Never sign out of it.');
+  });
+
+  it('spreads web areas over at most maxTesters lanes, and runs Chrome with its one role', async () => {
+    const three = ['Alpha', 'Beta', 'Gamma'].map(name => ({ name, platform: 'web', role: 'member', entry: `/${name.toLowerCase()}` }));
+    const pw = await runWorkflow('probe', { ...base, areas: three, roles, maxTesters: 2, readOnly: true }, quiet);
+    expect(pw.logs).toContain('3 web area(s) in 2 lane(s)');
+    expect(pw.calls.map(c => c.prompt.match(/session `([^`]+)`/)?.[1])).toEqual(['qa-1-alpha', 'qa-2-beta', 'qa-1-gamma']);
+    for (const c of pw.calls) expect(c.prompt).toContain('Read-only: this is a production app');
+    // No area claimed the shell, so the first one owns it
+    expect(pw.calls[0].prompt).toContain('You own the app shell');
+    expect(pw.calls[1].prompt).toContain('Another tester owns the app shell');
+    expect(pw.result.confirmed).toEqual([]);
+
+    const withOthers = [...three, { name: 'Admin', platform: 'web', role: 'admin', entry: '/admin' }, { name: 'Sign up', platform: 'web', role: 'guest', entry: '/signup' }];
+    const chrome = await runWorkflow('probe', { ...base, areas: withOthers, roles, maxTesters: 4, driver: 'chrome', chromeRole: 'member' }, quiet);
+    expect(chrome.logs).toContain('3 web area(s) in 1 lane(s)');
+    expect(chrome.result.skipped).toEqual([
+      { area: 'Admin', reason: 'it needs admin, and the QA browser is signed in as member' },
+      { area: 'Sign up', reason: 'it needs a signed-out browser, and the QA browser has one sign-in' },
+    ]);
+    for (const c of chrome.calls) {
+      expect(c.prompt).toContain('Driver: Claude in Chrome');
+      expect(c.prompt).toContain('the QA browser is already signed in');
+      expect(c.prompt).not.toContain("shouldn't reach this area");
+    }
+  });
+
+  it('replays large batches in sessions of their own', async () => {
+    const many = Array.from({ length: 10 }, (_, k) => finding('minor', `glitch ${k + 1}`));
+    const { labels, calls } = await runWorkflow('probe', { ...base, areas: [areas[0]], roles }, (_p, o) => {
+      if (o.label === 'explore: Dashboard') return report(many);
+      if (o.label?.startsWith('reproduce')) return { verdicts: [] };
+      return null;
+    });
+    expect(labels).toEqual(['explore: Dashboard', 'reproduce: Dashboard (1)', 'reproduce: Dashboard (2)', 'reproduce: Dashboard (retry) (1)', 'reproduce: Dashboard (retry) (2)']);
+    expect(calls.slice(1).map(c => c.prompt.match(/session `([^`]+)`/)?.[1])).toEqual([
+      'qa-1-check-dashboard-1', 'qa-1-check-dashboard-2', 'qa-1-check-dashboard-retry-1', 'qa-1-check-dashboard-retry-2',
+    ]);
+  });
+
+  it('rechecks fixed findings, gives criticals a second try, and never counts "intended" as fixed', async () => {
+    const fixed = [
+      { id: 'QA-1', severity: 'critical', title: 'blank page', platform: 'web', role: 'member', where: '/a', steps: ['x'], expected: 'e', actual: 'a' },
+      { id: 'QA-2', severity: 'important', title: 'overlap', platform: 'web', role: 'admin', where: '/b', steps: ['y'], expected: 'e', actual: 'a' },
+      { id: 'QA-3', severity: 'important', title: 'spinner', platform: 'ios', where: 'Home', steps: ['z'], expected: 'e', actual: 'a' },
+      { id: 'QA-4', severity: 'minor', title: 'back button', platform: 'android', where: 'Home', steps: ['w'], expected: 'e', actual: 'a' },
+      { id: 'QA-5', severity: 'minor', title: 'label', platform: 'web', role: 'member', where: '/c', steps: ['v'], expected: 'e', actual: 'a' },
+      { id: 'QA-6', severity: 'critical', title: 'crash', platform: 'web', role: 'member', where: '/d', steps: ['u'], expected: 'e', actual: 'a' },
+    ];
+    const { result, labels, calls } = await runWorkflow('probe', { ...base, mode: 'recheck', findings: fixed, roles, devices }, (_p, o) => {
+      if (o.label === 'recheck: web 1') {
+        return { verdicts: [
+          { id: 'QA-1', result: 'not-reproduced', reason: 'saves fine now' },
+          { id: 'QA-2', result: 'reproduced', reason: 'still overlaps', evidence: ['b.jpeg'] },
+          { id: 'QA-5', result: 'not-a-bug', reason: 'still happens, but it is intended' },
+          { id: 'QA-6', result: 'not-reproduced', reason: 'no crash' },
+        ] };
+      }
+      if (o.label === 'recheck: web 1: QA-6 (2nd try)') return { verdicts: [{ id: 'QA-6', result: 'reproduced', reason: 'crashed on the second run' }] };
+      if (o.label === 'recheck: iPhone 16') return { verdicts: [{ id: 'QA-3', result: 'blocked', reason: 'signed out' }] };
+      return null;
+    });
+    expect(labels).toEqual(['recheck: web 1', 'recheck: iPhone 16', 'recheck: web 1: QA-1 (2nd try)', 'recheck: web 1: QA-6 (2nd try)']);
+    expect(calls[0].prompt).toContain('Reproduce mode (recheck after fixes)');
+    expect(calls[0].prompt).toContain('App: http://localhost:3000');
+    expect(calls[0].prompt).toContain('member: as member: run `state-load <TASKS_DIR>/qa/.auth/member.json`');
+    expect(result.fixed).toEqual([{ id: 'QA-1', title: 'blank page', reason: 'saves fine now' }]);
+    expect(result.stillFailing).toEqual([
+      { id: 'QA-2', title: 'overlap', reason: 'still overlaps', evidence: ['b.jpeg'] },
+      { id: 'QA-6', title: 'crash', reason: 'crashed on the second run', evidence: [] },
+    ]);
+    expect(result.disputed).toEqual([{ id: 'QA-5', title: 'label', reason: 'still happens, but it is intended' }]);
+    expect(result.couldNotCheck).toEqual([
+      { id: 'QA-4', title: 'back button', reason: 'no android device is ready' },
+      { id: 'QA-3', title: 'spinner', reason: 'signed out' },
+    ]);
+  });
+
+  it('fails instead of reporting a clean run when nothing could run', async () => {
+    await expect(runWorkflow('probe', { areas: [] }, () => null)).rejects.toThrow(/no areas to test/);
+    await expect(runWorkflow('probe', { areas: [areas[0]], runDir: 'r' }, () => null)).rejects.toThrow(/nothing can be tested \(Dashboard: no URL for the web app\)/);
+    await expect(runWorkflow('probe', { ...base, areas: [areas[0]] }, () => null)).rejects.toThrow(/no tester returned/);
+    await expect(runWorkflow('probe', { mode: 'recheck', findings: [] }, () => null)).rejects.toThrow(/recheck needs args.findings/);
   });
 });

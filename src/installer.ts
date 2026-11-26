@@ -80,6 +80,8 @@ export const RESEARCH_AGENTS = [
   'research-codebase.md',
   'research-docs.md',
   'research-web.md',
+  // QA testers drive a browser or simulator for a long time: Sonnet does it well for far less
+  'qa.md',
 ];
 
 export const LIGHTWEIGHT_AGENTS = [
@@ -688,7 +690,7 @@ export function getAgentTier(filename: string): AgentTier {
  *
  * Tiers:
  * - lightweight: commit, changelog, handoff, cleanup, imagine, og (rote tasks)
- * - research: codebase/docs/web research (search + synthesize)
+ * - research: codebase/docs/web research (search + synthesize), and QA testing (qa)
  * - standard: refactor, test, blueprint, implement, etc. (balanced)
  * - heavyweight: audit, diagnose, secure (deep reasoning, high stakes)
  */

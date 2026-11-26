@@ -185,14 +185,16 @@ describe('installCodex', () => {
   it('keeps the workflow routes out of skills, since Codex has no workflows', async () => {
     await installCodex('project', root, 4);
     const paths = getCodexPaths('project', root);
-    for (const name of ['parallelize', 'secure', 'cleanup', 'a11y', 'dry', 'autopilot']) {
+    for (const name of ['parallelize', 'secure', 'cleanup', 'a11y', 'dry', 'autopilot', 'qa']) {
       const skill = fs.readFileSync(path.join(paths.skills, name, 'SKILL.md'), 'utf-8');
-      expect(skill, name).not.toMatch(/`sweep`|`streams`|"kinds"|"updateState"/);
+      expect(skill, name).not.toMatch(/`sweep`|`streams`|`probe`|"kinds"|"updateState"|"maxTesters"/);
     }
+    // Claude in Chrome is a Claude Code extension: Codex testers drive Playwright CLI and simulators
+    expect(fs.readFileSync(path.join(paths.skills, 'qa', 'SKILL.md'), 'utf-8')).not.toMatch(/Claude in Chrome|--chrome|select_browser/);
     expect(fs.readFileSync(path.join(paths.skills, 'parallelize', 'SKILL.md'), 'utf-8')).toContain('parallelize orchestrator agent');
-    for (const name of ['parallelize', 'secure', 'cleanup', 'a11y', 'dry']) {
+    for (const name of ['parallelize', 'secure', 'cleanup', 'a11y', 'dry', 'qa']) {
       const agent = fs.readFileSync(path.join(paths.agents, `${name}.toml`), 'utf-8');
-      expect(agent, name).not.toMatch(/Scan-Only Mode|Partition-only mode|Workflow Modes|`streams` workflow|`sweep`/);
+      expect(agent, name).not.toMatch(/Scan-Only Mode|Partition-only mode|Workflow Modes|`streams` workflow|`sweep`|`probe`|Claude in Chrome|ToolSearch/);
     }
     // The context cap that rules out general-purpose is a Claude Code agent setting, and asking in a
     // status message relies on Claude Code waking the session when a background agent finishes.
